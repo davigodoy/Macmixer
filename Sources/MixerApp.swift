@@ -379,7 +379,7 @@ private struct AppAudioRow: View {
                             MarqueeText(text: source.titles.count == 1 ? source.summary : source.label, fontSize: source.titles.count == 1 ? 12 : 13)
                                 .frame(maxWidth: .infinity)
                             if source.isCached {
-                                Text("Última informação recebida")
+                                Text(source.displayLabel)
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -387,7 +387,7 @@ private struct AppAudioRow: View {
                         } else {
                             MarqueeText(text: source.summary, fontSize: 12)
                                 .frame(maxWidth: .infinity)
-                            Text("\(app.name) · \(source.label)")
+                            Text("\(app.name) · \(source.displayLabel)")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -454,6 +454,13 @@ private struct AppAudioRow: View {
                         } label: {
                             outputMenuLabel(output.name, selected: settings.outputUID == output.uid)
                         }
+                    }
+                    if settings.outputUID != nil {
+                        Divider()
+                        Toggle("Silenciar ao desconectar a saída", isOn: Binding(
+                            get: { settings.muteOnDisconnect == true },
+                            set: { model.setMuteOnDisconnect($0, for: app.id) }
+                        ))
                     }
                 } label: {
                     HStack(spacing: 5) {

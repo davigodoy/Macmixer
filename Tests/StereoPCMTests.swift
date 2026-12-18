@@ -13,6 +13,7 @@ struct StereoPCMTests {
         testPlanarToInterleaved()
         testInterleavedToPlanar()
         testGainRamp()
+        testDrift()
         testPerceptualGain()
         testAggregateSampleRateValidation()
         testNativeRateConversion()
@@ -20,6 +21,43 @@ struct StereoPCMTests {
         testSafariProcessOwnership()
         testAudioSourceOrdering()
         print("Mixer tests passed (gain, mute, rate conversion, planar conversion, process ownership, source ordering)")
+    }
+
+    private static func testDrift() {
+        let invalid: [Float] = [.nan, .infinity, -.infinity, 1]
+        var clean = [Float](repeating: 0, count: 4)
+        clean.withUnsafeMutableBufferPointer { output in
+            _ = renderStereoFloat32(inputLeft: invalid, inputRight: invalid, outputLeft: output.baseAddress!,
+                                    outputRight: output.baseAddress!, frameCount: 2, gain: 0.5,
+                                    inputInterleaved: true, outputInterleaved: true)
+        }
+        expect(clean == [0, 0, 0, 0.5], "nonfinite samples must be silenced")
+        // One simulated hour per clock, with alternating callback jitter.
+        for ppm in [-300, 0, 300] {
+            var drift = ClockDriftController()
+            var fill = 1024
+            var remainder = 0
+            var slips = 0
+            for block in 0..<(48_000 * 3600 / 256) {
+                remainder += ppm * 256
+                fill += remainder / 1_000_000 + (block.isMultiple(of: 2) ? 128 : -128)
+                remainder %= 1_000_000
+                let correction = drift.adjustment(available: fill, requested: 256)
+                slips += abs(correction)
+                fill -= correction
+                expect((256...2048).contains(fill), "unbounded clock drift")
+            }
+            expect(ppm == 0 ? slips == 0 : slips > 50_000, "clock compensation")
+        }
+        // Four stereo frames in ring order starting at index 3.
+        let ring: [Float] = [2, -2, 3, -3, 4, -4, 1, -1]
+        for adjustment in -1...1 {
+            for frame in 0..<3 {
+                let pair = driftSample(ring, mask: 3, start: 3, frame: frame, count: 3, adjustment: adjustment)
+                let expected = 1 + Float(frame) * (1 + Float(adjustment) / 2)
+                expect(pair == (expected, -expected), "stereo phase or ring wrap")
+            }
+        }
     }
 
     private static func testInterleavedGainAndMute() {

@@ -9,6 +9,10 @@ struct NowPlayingSourceTests {
         precondition(nowPlayingSourceID(bundleIdentifier: "com.apple.Safari", sources: sources) == nil)
         precondition(nowPlayingSourceID(bundleIdentifier: "unknown", sources: sources) == nil)
         precondition(nowPlayingSourceID(bundleIdentifier: "com.apple.WebKit.GPU", sources: sources + [NowPlayingAudioSource(id: "pid-2", bundleIDs: ["com.apple.WebKit.GPU"])]) == nil)
+        let preferences = ["pid-12": 20, "pid-13": 30, "pid-example.app": 40, "com.apple.Music": 50]
+        let retained = retainedAudioSettings(preferences, liveIDs: ["pid-12"])
+        precondition(retained == ["pid-12": 20, "pid-example.app": 40, "com.apple.Music": 50])
+        precondition(retainedAudioSettings(retained) == ["pid-example.app": 40, "com.apple.Music": 50])
         testSourceMetadata()
         testMetadataCache()
         print("Now Playing source matching and metadata lifecycle tests passed")
@@ -36,6 +40,11 @@ struct NowPlayingSourceTests {
         let music = AudioMetadataSource(id: "com.apple.Music", bundleIDs: ["com.apple.Music"], isProducingAudio: true, isUnresolvedWebKit: false)
         let track = resolve([music], [], [music.id: "Track — Artist"])[music.id]
         precondition(track?.summary == "Track — Artist" && track?.label == "Faixa atual")
+        var cache = AudioSourceMetadataCache()
+        let current = cache.apply(sources: [music], browsers: [], fresh: [music.id: track!])
+        precondition(current[music.id]?.displayLabel == "Faixa atual")
+        let cached = cache.apply(sources: [music], browsers: [], fresh: [:])
+        precondition(cached[music.id]?.displayLabel == "Última informação recebida")
         let inactiveMusic = AudioMetadataSource(id: music.id, bundleIDs: music.bundleIDs, isProducingAudio: false, isUnresolvedWebKit: false)
         precondition(resolve([inactiveMusic], [], [music.id: "Previous track"]).isEmpty)
         precondition(audioMediaDisplayTitle(title: " Track\nname ", artist: "Artist") == "Track name — Artist")

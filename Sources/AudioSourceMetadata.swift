@@ -8,6 +8,14 @@ struct BrowserAudioMetadata: Equatable, Sendable {
     let titles: [String]
 }
 
+// PID-based source IDs are valid only while the client remains visible.
+// With no live IDs, retain only settings that can survive a restart.
+func retainedAudioSettings<Value>(_ settings: [String: Value], liveIDs: Set<String> = []) -> [String: Value] {
+    settings.filter { id, _ in
+        !id.hasPrefix("pid-") || Int32(id.dropFirst(4)) == nil || liveIDs.contains(id)
+    }
+}
+
 struct AudioMetadataSource {
     let id: String
     let bundleIDs: [String]
@@ -24,6 +32,7 @@ struct AudioSourceMetadata: Equatable {
     var tabs: [BrowserTabReference] = []
     var isCached = false
 
+    var displayLabel: String { isCached ? "Última informação recebida" : label }
     var summary: String { titles.joined(separator: " · ") }
 }
 

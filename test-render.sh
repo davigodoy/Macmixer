@@ -54,3 +54,14 @@ swiftc -swift-version 5 \
   -o "$NOW_PLAYING_TEST_BINARY"
 "$NOW_PLAYING_TEST_BINARY"
 
+
+POLICY_TEST_BINARY="${TMPDIR:-/tmp}/MixerOutputPolicyTests-$$"
+swiftc -swift-version 5 -parse-as-library \
+  -module-cache-path "$ROOT/build/TestModuleCache" \
+  -import-objc-header "$ROOT/Sources/MixerObjCBridge.h" \
+  -framework AppKit -framework AVFAudio -framework CoreAudio -framework ApplicationServices \
+  "$ROOT/build/MixerObjCBridgeTests.o" \
+  "$ROOT/Sources/"{AudioAppGrouping,AudioSourceMetadata,CoreAudioMixer,MediaRemoteNowPlayingScanner,SafariAudioTabScanner,StereoPCM}.swift \
+  "$ROOT/Tests/OutputPolicyTests.swift" \
+  -o "$POLICY_TEST_BINARY"
+"$POLICY_TEST_BINARY"

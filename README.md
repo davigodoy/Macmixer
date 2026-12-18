@@ -1,16 +1,19 @@
-# Mixer 0.16
+# Mixer 0.17
 
 Mixer de áudio nativo para macOS, na barra de menus. Controla volume, silêncio e saída de áudio por aplicativo.
 
 ## Download
 
-A versão compilada para Apple Silicon está em [dist/Mixer-0.16-macos-arm64.zip](dist/Mixer-0.16-macos-arm64.zip). Extraia e mova `Mixer.app` para `/Applications`.
+A versão compilada para Apple Silicon está em [dist/Mixer-0.17-macos-arm64.zip](dist/Mixer-0.17-macos-arm64.zip). Extraia e mova `Mixer.app` para `/Applications`.
 
 O ZIP usa assinatura ad hoc e não é notarizado. O macOS pode solicitar aprovação para abrir o aplicativo.
 
 ## Recursos
 
 - Volume, silêncio e dispositivo de saída por app.
+- No menu de saída de cada app, selecione um dispositivo e ative **Silenciar ao desconectar a saída** para manter o app em silêncio enquanto o dispositivo estiver ausente. Ao reconectar, o Mixer recupera o volume e o silêncio anteriores. Por padrão, o áudio segue para a saída do sistema.
+- A proteção depende da captura ativa. Durante a troca de rota, se a captura falhar ou se o Mixer for encerrado, o áudio pode sair pela saída original.
+- Após falhas de roteamento, o Mixer tenta novamente com intervalos crescentes de 5 a 60 segundos. Se a captura for negada, conceda a permissão e atualize manualmente.
 - Identificação de abas com áudio no Safari e navegadores Chromium.
 - Uma aba: ícone do navegador e título em uma linha. Várias abas: títulos aninhados abaixo do navegador.
 - Títulos com marquee, respeitando Reduzir Movimento.
@@ -53,11 +56,11 @@ O empacotamento compila uma cópia limpa, sem chaves, preferências, cache, diag
 ./test-render.sh
 ```
 
-A suíte cobre ganho, silêncio, conversão de taxa/canais, buffers PCM, exceções Objective-C, agrupamento de processos, leitura de abas e persistência do cache de metadados.
+A suíte cobre ganho, silêncio, conversão de taxa/canais, buffers PCM, exceções Objective-C, agrupamento de processos, leitura de abas e persistência do cache de metadados, deriva simulada dos relógios, reconexão e intervalos de recuperação.
 
 ## Arquitetura e limitações
 
-Core Audio Process Taps capturam clientes de áudio. Ganho e silêncio são aplicados em uma rota temporária; AVAudioEngine converte taxa e canais quando necessário. A taxa global dos dispositivos não é alterada.
+Core Audio Process Taps capturam clientes de áudio. Ganho e silêncio são aplicados em uma rota temporária; AVAudioEngine converte taxa e canais quando necessário. A taxa global dos dispositivos não é alterada. Quando há conversão, o Mixer monitora o preenchimento do buffer e interpola amostras estéreo para compensar pequenas diferenças entre os relógios de captura e reprodução.
 
 Processos auxiliares são associados ao app por identidade e árvore de processos. WebKit sem proprietário confirmado permanece genérico até uma identificação válida. Associações em cache exigem o mesmo processo de áudio e navegador; referências de Acessibilidade não são persistidas.
 

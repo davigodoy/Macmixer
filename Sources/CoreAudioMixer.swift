@@ -33,6 +33,20 @@ struct AppAudioSettings: Codable, Equatable {
     var volume: Int = 100
     var isMuted = false
     var outputUID: String?
+    // Missing in older preferences. nil preserves the system fallback.
+    var muteOnDisconnect: Bool?
+
+    func resolveOutput(outputs: [AudioOutput], defaultUID: String?) -> (targetUID: String?, settings: AppAudioSettings, notice: String?) {
+        guard let outputUID else { return (defaultUID, self, nil) }
+        if outputs.contains(where: { $0.uid == outputUID }) { return (outputUID, self, nil) }
+        guard muteOnDisconnect == true else {
+            return (defaultUID, self, "Saída desconectada. Usando a saída do sistema.")
+        }
+        // Keep the process tap active to suppress native playback without changing the saved mute.
+        var effective = self
+        effective.isMuted = true
+        return (defaultUID, effective, "Saída desconectada. Áudio silenciado até reconectar.")
+    }
 }
 
 private struct AudioAppCandidate {
@@ -90,6 +104,7 @@ final class MixerModel: ObservableObject {
     private var mediaRemoteDiagnostics = MediaRemoteNowPlayingSnapshot.unavailable.diagnosticLine
     private var listenerRegistrations: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var refreshInFlight = false
+    private var refreshPending = false
     private var forceRetryPending = false
     private var isStopped = false
     private var lastDiagnosticWrite = Date.distantPast
@@ -104,7 +119,10 @@ final class MixerModel: ObservableObject {
            let cache = try? JSONDecoder().decode(AudioSourceMetadataCache.self, from: data) { sourceMetadataCache = cache }
         if let data = UserDefaults.standard.data(forKey: "Mixer.appSettings"),
            let decoded = try? JSONDecoder().decode([String: AppAudioSettings].self, from: data) {
-            savedSettings = decoded.filter { !$0.key.hasPrefix("pid-") && $0.value != AppAudioSettings() }
+            savedSettings = retainedAudioSettings(decoded).filter { $0.value != AppAudioSettings() }
+            if savedSettings.count != decoded.count, let clean = try? JSONEncoder().encode(savedSettings) {
+                UserDefaults.standard.set(clean, forKey: "Mixer.appSettings")
+            }
         }
     }
 
@@ -137,6 +155,7 @@ final class MixerModel: ObservableObject {
         refreshTask = nil
         sourceMetadataTask?.cancel()
         sourceMetadataTask = nil
+        refreshPending = false
         forceRetryPending = false
         let systemObject = AudioObjectID(kAudioObjectSystemObject)
         for (address, listener) in listenerRegistrations {
@@ -243,6 +262,7 @@ final class MixerModel: ObservableObject {
     func refreshNow(forceRetry: Bool = false) {
         guard !isStopped else { return }
         if refreshInFlight {
+            refreshPending = true
             if forceRetry { forceRetryPending = true }
             return
         }
@@ -262,11 +282,14 @@ final class MixerModel: ObservableObject {
                 )
             }.value
             guard let self else { return }
+            guard !self.isStopped else { self.refreshInFlight = false; return }
             await self.apply(snapshot, forceRetry: forceRetry)
             self.refreshInFlight = false
-            if self.forceRetryPending {
+            if self.refreshPending {
+                let retry = self.forceRetryPending
+                self.refreshPending = false
                 self.forceRetryPending = false
-                self.refreshNow(forceRetry: true)
+                self.refreshNow(forceRetry: retry)
             }
         }
     }
@@ -327,6 +350,8 @@ final class MixerModel: ObservableObject {
         applySourceMetadataToAudioRows()
 
         let liveIDs = Set(newApps.map(\.id))
+        let retained = retainedAudioSettings(savedSettings, liveIDs: liveIDs)
+        if retained.count != savedSettings.count { savedSettings = retained }
         for staleID in sessions.keys.filter({ !liveIDs.contains($0) }) {
             sessions.removeValue(forKey: staleID)?.session?.stop()
             setRouteError(nil, for: staleID)
@@ -339,26 +364,20 @@ final class MixerModel: ObservableObject {
                 setRouteError(nil, for: app.id)
                 continue
             }
-            let settings = settings(for: app.id)
+            let route = settings(for: app.id).resolveOutput(outputs: newOutputs, defaultUID: defaultUID)
+            let settings = route.settings
             let shouldProcess = settings.volume < 100 || settings.isMuted || settings.outputUID != nil
             if !shouldProcess {
                 sessions.removeValue(forKey: app.id)?.session?.stop()
                 setRouteError(nil, for: app.id)
                 continue
             }
-            let requestedUID = settings.outputUID
-            let targetUID: String?
-            let missingRequestedOutput: Bool
-            if let requestedUID, newOutputs.contains(where: { $0.uid == requestedUID }) {
-                targetUID = requestedUID
-                missingRequestedOutput = false
-            } else {
-                targetUID = defaultUID
-                missingRequestedOutput = requestedUID != nil
-            }
+            let targetUID = route.targetUID
 
             let signature = RouteSignature(processIDs: app.processIDs, outputUID: targetUID)
+            var previousRetry: RouteRetry?
             if let record = sessions[app.id], record.signature == signature {
+                previousRetry = record.retry
                 if let session = record.session {
                     if session.hasRuntimeLayoutIssue() {
                         let diagnostic = session.diagnosticLine(
@@ -375,20 +394,20 @@ final class MixerModel: ObservableObject {
                             session: nil,
                             error: String(MixerAudioError.runtimeLayout.rawValue),
                             diagnostic: diagnostic,
-                            retryAfter: .distantFuture
+                            retry: RouteRetry()
                         )
                         mixerLogger.error("Audio buffer layout mismatch; stopped route for \(app.id, privacy: .public)")
                         setRouteError("Formato incompatível; áudio voltou à saída original.", for: app.id)
                         continue
                     }
-                        session.set(volume: settings.volume, muted: settings.isMuted)
+                    session.set(volume: settings.volume, muted: settings.isMuted)
                     setRouteError(
-                        missingRequestedOutput ? "Saída desconectada. Usando a saída do sistema." : nil,
+                        route.notice,
                         for: app.id
                     )
                     continue
                 }
-                if !forceRetry && Date() < record.retryAfter {
+                if !forceRetry && !record.retry.isDue() {
                     setRouteError(userFacingError(for: record.error), for: app.id)
                     if record.error == String(MixerAudioError.capturePermission.rawValue) { deniedCapture = true }
                     continue
@@ -397,7 +416,7 @@ final class MixerModel: ObservableObject {
 
             sessions.removeValue(forKey: app.id)?.session?.stop()
             guard let targetUID else {
-                sessions[app.id] = SessionRecord(signature: signature, session: nil, error: "no-output", diagnostic: "stage=route.resolve status=n/a app=\(app.id) pids=\(app.processPIDs) detail=no-output", retryAfter: .distantFuture)
+                sessions[app.id] = SessionRecord(signature: signature, session: nil, error: "no-output", diagnostic: "stage=route.resolve status=n/a app=\(app.id) pids=\(app.processPIDs) detail=no-output")
                 setRouteError("Nenhuma saída de áudio disponível.", for: app.id)
                 continue
             }
@@ -418,19 +437,24 @@ final class MixerModel: ObservableObject {
             }
             switch result {
             case let .success(session):
-                sessions[app.id] = SessionRecord(signature: signature, session: session, error: nil, diagnostic: nil, retryAfter: .distantFuture)
+                // The user can change volume, mute or destination while the graph starts.
+                let latest = self.settings(for: app.id).resolveOutput(outputs: newOutputs, defaultUID: defaultUID)
+                if latest.targetUID != targetUID {
+                    session.stop()
+                    refreshPending = true
+                    continue
+                }
+                session.set(volume: latest.settings.volume, muted: latest.settings.isMuted)
+                sessions[app.id] = SessionRecord(signature: signature, session: session, error: nil, diagnostic: nil)
                 mixerLogger.info("Routed \(app.id, privacy: .public) to \(targetUID, privacy: .public)")
-                setRouteError(
-                    missingRequestedOutput ? "Saída desconectada. Usando a saída do sistema." : nil,
-                    for: app.id
-                )
+                setRouteError(latest.notice, for: app.id)
             case let .failure(error):
                 let failure = error as? AudioRouteFailure
                 let audioError = failure?.kind ?? (error as? MixerAudioError)
                 let errorValue = audioError.map { String($0.rawValue) } ?? String(describing: error)
                 let diagnostic = failure?.diagnostic(appID: app.id, processPIDs: app.processPIDs)
                     ?? "stage=route.create status=n/a app=\(app.id) pids=\(app.processPIDs) detail=\(String(describing: error))"
-                sessions[app.id] = SessionRecord(signature: signature, session: nil, error: errorValue, diagnostic: diagnostic, retryAfter: .distantFuture)
+                sessions[app.id] = SessionRecord(signature: signature, session: nil, error: errorValue, diagnostic: diagnostic, retry: RouteRetry(previous: previousRetry, permissionDenied: audioError == .capturePermission))
                 mixerLogger.error("Route failed: \(diagnostic, privacy: .public)")
                 setRouteError(userFacingError(for: audioError.map { String($0.rawValue) }), for: app.id)
                 if audioError == .capturePermission { deniedCapture = true }
@@ -448,12 +472,17 @@ final class MixerModel: ObservableObject {
         savedSettings[id] ?? AppAudioSettings()
     }
 
+    private func effectiveMute(_ value: AppAudioSettings, for id: String) -> Bool {
+        value.isMuted || (value.muteOnDisconnect == true && value.outputUID != nil &&
+                          (value.outputUID != sessions[id]?.signature.outputUID || !outputs.contains { $0.uid == value.outputUID }))
+    }
+
     func setVolume(_ volume: Int, for id: String) {
         var value = settings(for: id)
         value.volume = min(100, max(0, volume))
         save(value, for: id)
         if let session = sessions[id]?.session {
-            session.set(volume: value.volume, muted: value.isMuted)
+            session.set(volume: value.volume, muted: effectiveMute(value, for: id))
         } else if value.volume < 100 || value.isMuted || value.outputUID != nil {
             refreshNow(forceRetry: true)
         }
@@ -465,7 +494,7 @@ final class MixerModel: ObservableObject {
         value.isMuted = muted
         save(value, for: id)
         if let session = sessions[id]?.session {
-            session.set(volume: value.volume, muted: value.isMuted)
+            session.set(volume: value.volume, muted: effectiveMute(value, for: id))
         } else if value.volume < 100 || value.isMuted || value.outputUID != nil {
             refreshNow(forceRetry: true)
         }
@@ -475,6 +504,22 @@ final class MixerModel: ObservableObject {
     func setOutput(_ outputUID: String?, for id: String) {
         var value = settings(for: id)
         value.outputUID = outputUID
+        if outputUID == nil { value.muteOnDisconnect = nil }
+        if value.muteOnDisconnect == true, sessions[id]?.signature.outputUID != outputUID {
+            sessions[id]?.session?.set(volume: value.volume, muted: true)
+        }
+        save(value, for: id)
+        refreshNow(forceRetry: true)
+        updateDiagnostics()
+    }
+
+    func setMuteOnDisconnect(_ enabled: Bool, for id: String) {
+        var value = settings(for: id)
+        guard let uid = value.outputUID else { return }
+        value.muteOnDisconnect = enabled ? true : nil
+        if enabled && (sessions[id]?.signature.outputUID != uid || !outputs.contains(where: { $0.uid == uid })) {
+            sessions[id]?.session?.set(volume: value.volume, muted: true)
+        }
         save(value, for: id)
         refreshNow(forceRetry: true)
         updateDiagnostics()
@@ -517,8 +562,8 @@ final class MixerModel: ObservableObject {
         ]
         for app in apps {
             let settings = settings(for: app.id)
-            let targetUID = settings.outputUID ?? defaultOutputUID ?? "none"
             let route = sessions[app.id]
+            let targetUID = route?.signature.outputUID ?? settings.outputUID ?? defaultOutputUID ?? "none"
             if app.processIDs.isEmpty {
                 lines.append("app=\(app.name) id=\(app.id) pids=\(app.processPIDs) processes=[\(attributionSummary(app.processAttributions))] target=\(targetUID) gain=\(settings.isMuted ? 0 : settings.volume)% status=WAITING (no active Core Audio client)")
             } else if let session = route?.session {
@@ -528,7 +573,7 @@ final class MixerModel: ObservableObject {
                     processAttributions: app.processAttributions,
                     targetUID: targetUID,
                     volume: settings.volume,
-                    muted: settings.isMuted,
+                    muted: effectiveMute(settings, for: app.id),
                     resetPeaks: shouldWrite
                 ))
             } else if let route, let diagnostic = route.diagnostic {
@@ -580,7 +625,7 @@ final class MixerModel: ObservableObject {
         guard pendingSaveTask != nil else { return }
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
-        if let data = try? JSONEncoder().encode(savedSettings) {
+        if let data = try? JSONEncoder().encode(retainedAudioSettings(savedSettings)) {
             UserDefaults.standard.set(data, forKey: "Mixer.appSettings")
         }
     }
@@ -617,10 +662,10 @@ final class MixerModel: ObservableObject {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            let shouldRetryFailedRoutes = selector != kAudioHardwarePropertyProcessObjectList
+            // Our own aggregate devices also trigger notifications. Respect retry deadlines.
             let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 DispatchQueue.main.async { [weak self] in
-                    self?.refreshNow(forceRetry: shouldRetryFailedRoutes)
+                    self?.refreshNow()
                 }
             }
             var mutableAddress = address
@@ -636,19 +681,36 @@ private struct RouteSignature: Equatable {
     let outputUID: String?
 }
 
+// Use monotonic time so clock adjustments cannot strand a failed route.
+struct RouteRetry {
+    let delay: TimeInterval
+    private let deadline: TimeInterval
+
+    init(previous: RouteRetry? = nil, permissionDenied: Bool = false,
+         now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let prior = previous?.delay ?? 0
+        delay = permissionDenied ? .infinity : (prior.isFinite ? min(60, max(5, prior * 2)) : 5)
+        deadline = now + delay
+    }
+
+    func isDue(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        now >= deadline
+    }
+}
+
 private final class SessionRecord {
     let signature: RouteSignature
     let session: AudioRouteSession?
     let error: String?
     let diagnostic: String?
-    let retryAfter: Date
+    let retry: RouteRetry
 
-    init(signature: RouteSignature, session: AudioRouteSession?, error: String?, diagnostic: String?, retryAfter: Date) {
+    init(signature: RouteSignature, session: AudioRouteSession?, error: String?, diagnostic: String?, retry: RouteRetry = RouteRetry()) {
         self.signature = signature
         self.session = session
         self.error = error
         self.diagnostic = diagnostic
-        self.retryAfter = retryAfter
+        self.retry = retry
     }
 }
 
@@ -1016,6 +1078,7 @@ private struct StereoFloatBufferSet {
 /// Single-producer/single-consumer ring used only when the tap and selected output
 /// have different nominal rates. Storage is allocated before either real-time callback starts.
 private final class StereoFloatRingBuffer {
+    private var drift = ClockDriftController()
     private let capacity = 16_384
     private let mask = 16_383
     private let samples: UnsafeMutablePointer<Float>
@@ -1041,8 +1104,8 @@ private final class StereoFloatRingBuffer {
             let left = source.left[sourceIndex]
             let right = source.right[source.interleaved ? sourceIndex + 1 : sourceIndex]
             let ringIndex = (Int(write &+ Int64(frame)) & mask) * 2
-            samples[ringIndex] = left
-            samples[ringIndex + 1] = right
+            samples[ringIndex] = finiteSample(left)
+            samples[ringIndex + 1] = finiteSample(right)
         }
         if count > 0 { _ = OSAtomicAdd64Barrier(Int64(count), &writeFrame) }
         if count < source.frameCount {
@@ -1093,6 +1156,7 @@ private final class StereoFloatRingBuffer {
         let write = OSAtomicAdd64Barrier(0, &writeFrame)
         let read = OSAtomicAdd64Barrier(0, &readFrame)
         let available = max(0, min(capacity, Int(write &- read)))
+        let adjustment = drift.adjustment(available: available, requested: frameCount)
         let count = min(frameCount, available)
         var inputPeak: Float = 0
         var outputPeak: Float = 0
@@ -1100,9 +1164,8 @@ private final class StereoFloatRingBuffer {
         let step = count > 1 ? (targetGain - startGain) / Float(count - 1) : 0
         for frame in 0..<count {
             let gain = frame == count - 1 ? targetGain : startGain + step * Float(frame)
-            let ringIndex = (Int(read &+ Int64(frame)) & mask) * 2
-            let inputLeft = samples[ringIndex]
-            let inputRight = samples[ringIndex + 1]
+            let (inputLeft, inputRight) = driftSample(samples, mask: mask, start: Int(read) & mask,
+                                                      frame: frame, count: count, adjustment: adjustment)
             let outputLeft = inputLeft * gain
             let outputRight = inputRight * gain
             if inputLeft.isFinite { inputPeak = max(inputPeak, abs(inputLeft)) }
@@ -1115,7 +1178,7 @@ private final class StereoFloatRingBuffer {
         }
         if count > 0 {
             state.pointee.currentGain = targetGain
-            _ = OSAtomicAdd64Barrier(Int64(count), &readFrame)
+            _ = OSAtomicAdd64Barrier(Int64(count + adjustment), &readFrame)
         }
         if count < frameCount {
             _ = OSAtomicAdd32Barrier(Int32(min(frameCount - count, Int(Int32.max))), &underflowFrames)
